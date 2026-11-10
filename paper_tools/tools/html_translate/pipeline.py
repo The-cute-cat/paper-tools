@@ -7,14 +7,15 @@
 import re
 import sys
 import time
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Optional
 
-import requests
+import unicodedata
 from bs4 import BeautifulSoup, Tag
 
+from .parser import Block, _fg_color_of, _row_cells, _table_rows
+from .sources import detect_source, parse_arxiv_id  # noqa: F401  (parse_arxiv_id 保留导出)
 from ...config import get_settings
 from ...core.downloader import download_binary, download_text
 from ...core.exporter import html_to_docx, html_to_pdf
@@ -22,8 +23,6 @@ from ...core.glossary import Glossary, KEEP_AS_IS, Term, WRONG_VARIANT_MAP
 from ...core.translator import LLMTranslator, TABLE_UNTRANSLATABLE_MARKER
 from ...core.user_io import confirm_overwrite
 from ...logging_setup import get_logger
-from .parser import Block, _fg_color_of, _row_cells, _table_rows
-from .sources import detect_source, parse_arxiv_id  # noqa: F401  (parse_arxiv_id 保留导出)
 
 logger = get_logger()
 
@@ -331,19 +330,59 @@ def _degrade_dangling_anchors(text: str) -> str:
         lambda m: m.group(0) if m.group(2) in anchors else m.group(1), text)
 
 
-def _escape_md_atx_headings(md: str) -> str:
-    """转义 markdown 行首的 ATX 标题标记（# ~ ######），避免正文 / 提示词模板里
-    字面以 "#..." 开头的行（如附录 A 的 "## Given Question"）被误渲染成标题。
+def _escape_md_atx_headings(md: str, *, escape: bool = True) -> str:
+    """转义 markdown 行首的 ATX 标题标记（# ~ ######）与 Setext 下划线（===）。
+
+    正文 / 提示词模板里字面以 "#..." 开头的行（如附录 A 的 "## Given Question"）
+    会被误渲染成标题。整行由 "=" 组成的 "==========" 更危险——它是 **Setext 一级
+    标题的下划线**，会把上一行整段文字抬成 H1（2026-11：2406.15481 附录 D.4 的
+    CSRT 评测 prompt 因此变成满屏超大字号）。
+
+    只处理 "="：整行 "-" 是合法的水平分隔线，转义会破坏正文排版。
+
+    escape=False 用于围栏代码块 / 公式 / 表格 / 脚注：这些内容由 ``` 或 $$ 包裹，
+    内部文字不会被当标题解析，反而必须逐字保留（Python 的 "# 注释"、prompt 里的
+    "====" 分隔线被转义后会直接显示反斜杠）。
 
     真正的章节标题由 heading/title 分支生成（其 # 前缀是程序加的，不经过此函数）。
     已带反斜杠转义的（"\\#\\# ..."）不会重复转义。
     """
+    if not escape:
+        return md
     out: list[str] = []
     for ln in md.split("\n"):
         if re.match(r"^#{1,6}(\s|$)", ln):
             ln = "\\" + ln
+        elif re.fullmatch(r"=+", ln.strip()):
+            # 逐个转义：只转第一个会留下 "==…=="，反而被 Typora 当成
+            # ==高亮== 语法，把后面整段 prompt 标成黄色（2026-11 实测）。
+            ln = ln.replace("=", "\\=")
         out.append(ln)
     return "\n".join(out)
+
+
+# 渲染流水线自己会写进 markdown 的 HTML 标签，必须保持可渲染。
+# 其余形如 <xxx> 的尖括号是 prompt 模板里的类型占位符（<str> / <float> / <input>），
+# 被 Markdown 当成内联 HTML 后：轻则显示成灰色标签样式，重则整个被吃掉。
+_MD_HTML_TAGS = frozenset("""
+a b br code del details div em figcaption figure font hr i img ins kbd li mark
+ol p pre s small span strong sub summary sup table tbody td th thead tr u ul
+""".split())
+
+_INLINE_TAG_RE = re.compile(r"<(/?)([A-Za-z][A-Za-z0-9]*)([^<>]*)>")
+
+
+def _escape_placeholder_tags(md: str) -> str:
+    """把 prompt 模板里的占位符尖括号转义成字面量。
+
+    附录里的提示词模板常含 ``<str>``、``<float>`` 这类类型占位符（LaTeXML 在 HTML
+    里已写成 ``&lt;str&gt;``，转成 markdown 后就成了裸尖括号）。Markdown 会把
+    ``<xxx>`` 当内联 HTML 标签处理，``<input>`` 这类真标签甚至会被整段吞掉。
+    这里只转义流水线不会写入的标签名，``<strong>``/``<a>``/``<img>`` 等保持原样。
+    """
+    def _sub(m: re.Match) -> str:
+        return m.group(0) if m.group(2).lower() in _MD_HTML_TAGS else "\\" + m.group(0)
+    return _INLINE_TAG_RE.sub(_sub, md)
 
 
 def _attach_anchor(md: str, anchor: str, kind: str) -> str:
@@ -454,13 +493,16 @@ def _render_block_md(block: Block, translation: str, img_mapping: dict[str, str]
         # 原文模式(use_original)直接输出 rich 引用块 block.raw，不再从纯文本
         # block.text 重新拼装，避免提示词框内的强调（如 MUST/Do NOT）丢失。
         if use_original and block.raw and block.raw.strip():
-            return _escape_md_atx_headings(block.raw + "\n")
+            return _escape_placeholder_tags(
+                _escape_md_atx_headings(block.raw + "\n"))
         # 译文模式：把译文按行拆分，逐行加 "> " 前缀（仅 1 层），最终 markdown
         # 渲染是一个引用块；多余空行也保留 "> " 占位，避免破坏块结构。
         # 同时清除可能混入的 ⟦NEWPAR⟧ 标记（text_box 已按原文固定段落拆分渲染）。
         text = translation
         lines = _split_text_box_lines(_NEWPAR_RE.sub("", text).strip())
-        return _escape_md_atx_headings("\n".join(f"> {ln}" if ln else "> " for ln in lines) + "\n")
+        return _escape_placeholder_tags(
+            _escape_md_atx_headings(
+                "\n".join(f"> {ln}" if ln else "> " for ln in lines) + "\n"))
     if block.kind == "list_item":
         # 列表项严格保持单段渲染：一个块 = 一条 list_item，
         # 即便译文里残留了 ⟦NEWPAR⟧ 标记（不该出现，兜底清洗），也不应拆段。
@@ -499,7 +541,9 @@ def _render_block_md(block: Block, translation: str, img_mapping: dict[str, str]
         raw = block.raw
         for orig, local in img_mapping.items():
             raw = raw.replace(orig, local)
-        return _escape_md_atx_headings(f"{raw}\n")
+        # 围栏代码块 / $$ 公式 / HTML 表格里的 # 和 ==== 都属于内容本身，
+        # 转义只会让它们带着反斜杠显示出来。
+        return _escape_md_atx_headings(f"{raw}\n", escape=False)
     return _escape_md_atx_headings(f"{block.text if use_original else translation}\n")
 
 
