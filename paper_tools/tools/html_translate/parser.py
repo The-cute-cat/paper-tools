@@ -600,6 +600,12 @@ def _looks_like_inline_math(tex: str) -> bool:
 
 _MATH_SPAN_RE = re.compile(r"\$([^$\n]+)\$")
 
+# 只由一个二元运算符构成的公式：这类行内数学是在当"连字符/乘号"用
+# （Mixtral-8$\times$7B、10$\pm$2），前后不该补空格。
+_BARE_OP_RE = re.compile(
+    r"^(?:\\(?:times|cdot|div|pm|mp|ast|star|circ|approx|sim|leq?|geq?|neq?)|[+\-*/=<>×·±÷])$"
+)
+
 
 def _fix_math_spacing(text: str) -> str:
     """统一行内公式与相邻文字的间距，且**不改动公式内部**。
@@ -607,22 +613,30 @@ def _fix_math_spacing(text: str) -> str:
     旧实现用两条不区分开/闭定界符的正则全局替换，会把空格插进公式内部，
     产出 ``$ \\Delta $``、``$ =0$`` 这类脏数据（2026-03 审计 Minionese）。
     这里按公式边界分段处理：公式内部 strip，公式外侧只在必要时补一个空格。
+
+    例外：公式内容**只有一个二元运算符**（``$\\times$`` / ``$\\cdot$`` / ``$-$`` …）
+    时不补空格。LaTeX 里 ``Mixtral-8$\\times$7B``、``LT``12$\\times$12`` 这类写法是
+    「把符号当连字符用」，两侧原本紧贴；补空格会把模型名/规格切成三段
+    （2026-11 审计：17 处 ``Mixtral-8 $\\times$ 7B``）。
     """
     if "$" not in text:
         return text
     out: list[str] = []
     pos = 0
+    last_tight = False
     for m in _MATH_SPAN_RE.finditer(text):
         out.append(re.sub(r"[ \t]+", " ", text[pos:m.start()]))
         inner = m.group(1).strip()
-        # 公式前：紧贴文字/右括号等则补一个空格（左括号/已有空白则不加）
-        if out and out[-1] and not out[-1][-1].isspace() and out[-1][-1] not in "([{$":
-            out.append(" ")
+        last_tight = bool(_BARE_OP_RE.match(inner))
+        if not last_tight:
+            # 公式前：紧贴文字/右括号等则补一个空格（左括号/已有空白则不加）
+            if out and out[-1] and not out[-1][-1].isspace() and out[-1][-1] not in "([{$":
+                out.append(" ")
         out.append(f"${inner}$")
         pos = m.end()
     tail = re.sub(r"[ \t]+", " ", text[pos:])
-    # 公式后：紧贴文字则补空格；后接标点则不补
-    if out and out[-1].endswith("$") and tail and not tail[0].isspace() \
+    # 公式后：紧贴文字则补空格；后接标点则不补。运算符类公式两侧都不补。
+    if out and out[-1].endswith("$") and not last_tight and tail and not tail[0].isspace() \
             and tail[0] not in ",.;:)]}，。；：）】":
         out.append(" ")
     out.append(tail)
@@ -722,8 +736,13 @@ def _rich_text(tag: Tag, keep_color: bool = False) -> str:
                         else:  # "short"
                             display = vis if vis else clean_title
                         if url:
-                            # 浏览器原生 title 属性显示为悬浮提示，论文名挂在这里
-                            parts.append(f"[{display}]({url} \"{clean_title}\")")
+                            # 浏览器原生 title 属性显示为悬浮提示，论文名挂在这里。
+                            # title 与 URL 里的 " 和 \ 必须转义：论文标题本身常带引号
+                            # （如 …the cognitive basis of "theory of mind"），不转义会
+                            # 提前闭合链接，正文漏出 `"")` 残片（2026-11 审计 4 处）。
+                            safe_title = clean_title.replace("\\", "\\\\").replace('"', '\\"')
+                            safe_url = url.replace(" ", "%20").replace('"', "%22")
+                            parts.append(f"[{display}]({safe_url} \"{safe_title}\")")
                         else:
                             # cite_search_engine=none：不挂搜索引擎外链，退化为纯文本
                             parts.append(display)
@@ -798,17 +817,29 @@ def _rich_text(tag: Tag, keep_color: bool = False) -> str:
             if inner.strip():
                 parts[start:] = [f'<span style="color:{color};">{inner}</span>']
             return
-        if "ltx_emph" in cls or "ltx_font_italic" in cls or name in ("em", "i"):
-            parts.append("*")
+        italic = "ltx_emph" in cls or "ltx_font_italic" in cls or name in ("em", "i")
+        bold = "ltx_font_bold" in cls or name in ("b", "strong")
+        # 下划线：markdown 没有对应语法，只能保留为 HTML <u>。LaTeXML 用
+        # ltx_underline 标注"次优/最佳"，表格里常与粗体并用（粗体=最优、
+        # 下划线=次优）。当成普通装饰类名丢掉后标记无法恢复（2409.17458
+        # 的 Table 10 就有 94.36 等下划线数值被抹平）。
+        underline = "ltx_underline" in cls or name == "u"
+        if italic or bold or underline:
+            # 逐个包裹：斜体 *…*、粗体 **…**、下划线 <u>…</u>；
+            # 三者可叠加（\underline{\textbf{…}} 同时带 ltx_font_bold）。
+            marks: list[tuple[str, str]] = []
+            if italic:
+                marks.append(("*", "*"))
+            if bold:
+                marks.append(("**", "**"))
+            if underline:
+                marks.append(("<u>", "</u>"))
+            for opener, _ in marks:
+                parts.append(opener)
             for c in node.children:
                 _walk_child(c)
-            parts.append("*")
-            return
-        if "ltx_font_bold" in cls or name in ("b", "strong"):
-            parts.append("**")
-            for c in node.children:
-                _walk_child(c)
-            parts.append("**")
+            for _, closer in reversed(marks):
+                parts.append(closer)
             return
         if name == "a":
             href = _as_str(node.get("href")) or ""
@@ -1224,9 +1255,13 @@ def parse_arxiv_html(
             name = re.sub(r"\[\^?([^][]+)\]", r"<sup>\1</sup>", name)
             name = re.sub(r"\^\{([^{}]*)}", r"<sup>\1</sup>", name)
             name = re.sub(r"_\{([^{}]*)}", r"<sub>\1</sub>", name)
-            if not name:
+            # 个别论文的 .ltx_creator 只有 contact 没有 ltx_personname（LaTeXML 把
+            # 「第二个通讯作者的邮箱行」单独渲染成一个 creator）。这类条目不能
+            # 直接 continue —— 会整条丢掉邮箱/机构信息（2026-11 审计：pujara@isi.edu
+            # 就是这样消失的）。无姓名时仍然解析 contact，下面单独成行输出。
+            if not name and creator.find(class_="ltx_contact") is None:
                 continue
-            aff = ""
+            affs: list[str] = []
             roles: list[str] = []
 
             def _role_of(text: str) -> str:
@@ -1250,7 +1285,11 @@ def parse_arxiv_html(
                 if not contact_text:
                     continue
                 if "ltx_role_affiliation" in cls:
-                    aff = contact_text
+                    # 一位作者可挂多个机构（LaTeX 的 \affil{1,2}）。旧实现用
+                    # 单变量覆盖，只留最后一个机构（2026-11 审计：Yifan Jiang
+                    # 的 Hippocratic AI 被 USC 覆盖丢失）。
+                    if contact_text not in affs:
+                        affs.append(contact_text)
                 elif "ltx_role_thanks" in cls:
                     roles.append(_role_of(contact_text))
                 elif "ltx_role_email" in cls:
@@ -1272,13 +1311,21 @@ def parse_arxiv_html(
                 if note_text:
                     roles.append(_role_of(note_text))
             roles = list(dict.fromkeys(roles))  # 去重且保序
-            # 组装：机构放最前，身份说明随后，姓名后的上标保留。例如：
+            if not name:
+                # 无姓名的 contact 行：不拼成 "(…)" 空作者，只把 contact 本身
+                # 作为一条独立行保留（通常是共享邮箱 / 第二通讯说明）。
+                if not affs and not roles:
+                    continue
+                author_entries.append(" / ".join(dict.fromkeys(affs + roles)))
+                continue
+            # 组装：机构放最前（多机构用 "; " 连接），身份说明随后，姓名后的上标
+            # 保留。例如：
             #   Changliang Li (Beijing Language and Culture University, Corresponding author)
             #   Pengyuan Liu<sup>2</sup> (MIT)
             #   Alice Foo (MIT, Equal contribution)
             parts: list[str] = []
-            if aff:
-                parts.append(aff)
+            if affs:
+                parts.append("; ".join(affs))
             parts.extend(roles)
             suffix = f" ({', '.join(parts)})" if parts else ""
             entry = f"{name}{suffix}"
@@ -1372,7 +1419,7 @@ def parse_arxiv_html(
             raw_title = _strip_tag_prefix(_plain_text(title_tag))
             blocks.append(Block(kind="heading", level=2, text=raw_title, raw=raw_title,
                                 meta={"html_id": _html_id_of(title_tag)}))
-        _walk_section(sec, blocks, img_mapping, base_url)
+        _walk_section(sec, blocks, img_mapping, base_url, parent_level=2)
 
     # References 整节回收（此前被整节丢弃，正文引用 #bib.xxx 全部悬空）
     _append_bibliography(soup, blocks)
@@ -1765,8 +1812,17 @@ def _emit_verbatim_pre(pre: Tag, blocks: list[Block]) -> None:
 
 
 def _walk_section(sec: Tag, blocks: list[Block], img_mapping: dict[str, str],
-                  base_url: str = "") -> None:
-    """按文档顺序遍历 section 的直接子内容节点。"""
+                  base_url: str = "", parent_level: int = 2) -> None:
+    """按文档顺序遍历 section 的直接子内容节点。
+
+    ``parent_level`` 是当前 section 自身标题的 markdown 级别；子标题一律取
+    ``parent_level + 1``（最多 4），而不是按标签类型固定 H3/H4。
+
+    LaTeXML 会把未命名的中间层折叠掉，出现 ``\\subsubsection`` 直接嵌在
+    ``section`` 下的形态（如 ``<section id="S6.SS0.SSSx1" class="ltx_subsubsection">``，
+    中间那层 subsection 无标题被丢弃）。此时若按标签硬编码 H4，大纲会出现
+    H2 → H4 的跳级；按实际深度给 H3 才符合 markdown 语义。
+    """
     for child in sec.children:
         if not isinstance(child, Tag):
             continue
@@ -1776,12 +1832,12 @@ def _walk_section(sec: Tag, blocks: list[Block], img_mapping: dict[str, str],
             c in " ".join(cls) for c in ("ltx_subsection", "ltx_subsubsection")
         ):
             title_tag = child.find(class_=re.compile(r"ltx_title_(subsection|subsubsection)"))
+            level = min(parent_level + 1, 4)
             if title_tag:
                 raw_title = _strip_tag_prefix(_plain_text(title_tag))
-                level = 3 if "ltx_title_subsection" in (title_tag.get("class") or []) else 4
                 blocks.append(Block(kind="heading", level=level, text=raw_title, raw=raw_title,
                                     meta={"html_id": _html_id_of(title_tag)}))
-            _walk_section(child, blocks, img_mapping, base_url)
+            _walk_section(child, blocks, img_mapping, base_url, parent_level=level)
             continue
 
         # LaTeXML oxide 可能把 verbatim 代码块直接挂在 section 下（罕见，防御）
@@ -1858,10 +1914,15 @@ def _walk_section(sec: Tag, blocks: list[Block], img_mapping: dict[str, str],
         if "ltx_paragraph" in " ".join(cls):
             # 段落小标题（如 <h4 class="ltx_title_paragraph">）—— 这些是结构性子节点，
             # 不参与下面的"按文档顺序混合 paragraph/equation"传递。
+            # \paragraph 的 md 层级跟随实际嵌套深度，而不是固定 H4：它直接挂在
+            # section 下时（如 Related Work 里的两个小标题）固定在 H4 会让大纲出现
+            # H2 → H4 的跳级；挂在 subsection/subsubsection 下才保留 H4。
+            para_level = min(parent_level + 1, 4)
             for h4 in child.find_all(class_="ltx_title_paragraph", recursive=False):
                 raw_title = _strip_tag_prefix(_plain_text(h4))
                 if raw_title:
-                    blocks.append(Block(kind="heading", level=4, text=raw_title, raw=raw_title,
+                    blocks.append(Block(kind="heading", level=para_level,
+                                        text=raw_title, raw=raw_title,
                                         meta={"html_id": _html_id_of(h4)}))
 
             # ltx_paragraph 内可能嵌套 <div class="ltx_para"> 而 <div> 内再嵌
@@ -2758,20 +2819,30 @@ def _clean_table_html(table: Tag) -> None:
     _sanitize_table_links(table)
     for span in table.find_all("span"):
         cls = span.get("class") or []
-        bold = "ltx_font_bold" in cls
-        italic = "ltx_font_italic" in cls
-        if bold and italic:
-            # 同时加粗+斜体（如 \textbf{\textit{Traditional Method}}）：单标签无法
-            # 同时表达，用 <strong><em>…</em></strong> 嵌套。
-            em = BeautifulSoup("", "html.parser").new_tag("em")
-            for child in list(span.contents):
-                em.append(child.extract())
-            span.append(em)
-            span.name = "strong"
-        elif bold:
-            span.name = "strong"
-        elif italic:
-            span.name = "em"
+        # 语义标签按粗体 → 斜体 → 下划线顺序排列，组合时依次嵌套
+        # （\underline{\textbf{…}} 这类"既加粗又下划线"的标注在评估表里很常见：
+        #  粗体=当列最优、下划线=次优，两者必须能同时表达）。
+        marks = [name for name, key in (("strong", "ltx_font_bold"),
+                                        ("em", "ltx_font_italic"),
+                                        ("u", "ltx_underline"))
+                 if key in cls]
+        if not marks:
+            continue
+        if len(marks) == 1:
+            span.name = marks[0]
+            continue
+        # 多标签叠加：最内层用 marks[-1] 包住原有内容，其余从内向外逐层包裹，
+        # 最外层直接复用 span 自身，避免多一层无意义包装。
+        inner = BeautifulSoup("", "html.parser").new_tag(marks[-1])
+        for child in list(span.contents):
+            inner.append(child.extract())
+        span.append(inner)
+        node = inner
+        for tag_name in reversed(marks[1:-1]):
+            outer = BeautifulSoup("", "html.parser").new_tag(tag_name)
+            node.wrap(outer)
+            node = outer
+        span.name = marks[0]
     # 注意：find_all 不含自身，需把 <table> 根节点也纳入类名清理。
     for tag in [table, *table.find_all(True)]:
         cls = tag.get("class")
@@ -2801,6 +2872,13 @@ def _clean_table_html(table: Tag) -> None:
                 changed = True
         if not changed:
             break
+    # 删除完全空的 span（无文字、无子元素）。LaTeXML 用
+    # <span style="background-color:black;"></span> 画表头分组线，这类 span 宽高
+    # 都是 0，在浏览器里不产生任何视觉效果，但 Typora 会把空标签显式显示成源码
+    # （2409.17458 的 T14 有 16 处）。
+    for span in table.find_all("span"):
+        if not span.get_text(strip=True) and span.find(True) is None:
+            span.decompose()
 
 
 # HTML 直出表格统一套在带有该样式的 <div> 里：表格按内容撑宽，超出正文栏宽时由
@@ -3178,6 +3256,15 @@ def _collect_table_text(tbl: Tag) -> str:
     if not grid:
         return ""
     max_cols = max(max_cols, max(len(r) for r in grid))
+
+    # 单列表不是表：LaTeXML 会把「整块文本」渲染成 1 列 <table>（如实验输出样例、
+    # System Prompt、失败案例，本论文 Table 8/9/20–25 共 8 张）。GFM 表格强制
+    # 有表头，唯一那行会被当成 <thead> 渲染 —— 既加粗居中，又让读者以为它是
+    # 表头而不是正文。这类结构按段落输出，保留 <br> 换行与颜色 span。
+    # 注意：GFM 语法本身允许 1 列，但语义上它不是表；宁可退化成段落。
+    if max_cols == 1:
+        paras = [r[0].strip() for r in grid if r and r[0].strip()]
+        return "\n\n".join(paras)
     grid = [r + [""] * (max_cols - len(r)) for r in grid]
 
     # 收集所有被识别为 header 的 rows；非 header rows 才是 body row。
