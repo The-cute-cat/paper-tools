@@ -172,7 +172,13 @@ def _source_from_local_html(path: Path) -> Source:
         return Source(kind="springer", key=key, origin_url=origin, display_name="Springer",
                       base_url="https://link.springer.com/", local_html=path,
                       parser=partial(_parse_springer, article_url=article_url))
-    return Source(kind="arxiv", key=key, origin_url="", display_name="arXiv",
+    # 本地 arXiv HTML 同样需要文档根：parser 用 base_url 把 src="/2410.10700v3/x.png"
+    # 这类相对路径补全成可访问的完整 URL，缺了会输出 "/2410.10700v3/x.png"，
+    # 在 Typora / 浏览器里指向本地磁盘根目录而失效。
+    base_id = re.sub(r"v\d+$", "", key, flags=re.IGNORECASE)
+    return Source(kind="arxiv", key=key,
+                  origin_url=f"https://arxiv.org/abs/{base_id}",
+                  display_name="arXiv", base_url="https://arxiv.org/html/",
                   local_html=path, parser=_parse_arxiv)
 
 

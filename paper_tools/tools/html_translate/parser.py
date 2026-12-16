@@ -890,7 +890,24 @@ def _rich_text(tag: Tag, keep_color: bool = False) -> str:
         else ln
         for ln in text.split("\n")
     )
+    # 转义 setext 下划线：紧跟文本行的 "---" / "===" 会被 CommonMark 当作标题下划线，
+    # 把上一行提升成 H1/H2。论文附录取 prompt 模板时，字面分隔线常与占位符相邻
+    # （如 "{generation}" 下一行就是 "---"，2402.04249 附录 C.4.1 因此把 {generation}
+    # 渲染成了二级标题）。转义后按原文显示为普通分隔线，不改变内容。
+    text = _escape_setext_underlines(text)
     return text.strip()
+
+
+_SETEXT_UNDERLINE_RE = re.compile(r"^[ \t]{0,3}(?:-{2,}|={2,})[ \t]*$")
+
+
+def _escape_setext_underlines(text: str) -> str:
+    """给紧跟在文本行后的 ``---`` / ``===`` 加反斜杠，避免上一行被当成标题。"""
+    lines = text.split("\n")
+    for i in range(1, len(lines)):
+        if lines[i - 1].strip() and _SETEXT_UNDERLINE_RE.match(lines[i]):
+            lines[i] = "\\" + lines[i].lstrip()
+    return "\n".join(lines)
 
 
 def _plain_text(node: Tag | NavigableString, *, wrap_math: bool = False) -> str:
@@ -1072,6 +1089,75 @@ def _simplify_tex_plain(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _repair_swallowed_sections(soup: "BeautifulSoup") -> int:
+    """把被未闭合 ``<code class="ltx_verbatim">`` 吞掉的章节提升回原层级。
+
+    LaTeXML 偶发不闭合行内代码块：2404.01318 的 3.2 节末尾是
+    ``<code class="ltx_verbatim">`` + 一张 SVG，之后直接跟
+    ``<section id="S3.SS3">``，全文没有对应的 ``</code>``。于是 3.3 起的全部
+    章节、第 4/5 节、参考文献与附录都成了这个 code 的后代，顶层 section
+    遍历完全看不到 —— 表现为「正文到 3.2 就跳到参考文献」的截断假象。
+
+    这里按文档顺序把错位的 section 提升到它本该所在的容器：顶层章节
+    （``ltx_section`` / ``ltx_appendix``）不能有 section 祖先，subsection 的父级
+    必须是 ``ltx_section``，subsubsection 的父级必须是 ``ltx_subsection``。
+    因为章节是被连续吞成一串嵌套的，逐个「追加到目标末尾」恰好能还原原有先后
+    顺序，所以循环到不再有变化为止。
+
+    仅在检测到 verbatim 内含 section（畸形特征）时启用，不影响正常文档。
+
+    返回被移动的 section 个数（0 表示 HTML 结构正常）。
+    """
+    weird = [vb for vb in soup.find_all(["code", "pre"], class_="ltx_verbatim")
+             if vb.find(["section", "figure", "table"]) is not None]
+    if not weird:
+        return 0
+    article = soup.find("article") or soup.find(class_="ltx_page_content") or soup.body
+    if article is None:
+        return 0
+    moved = 0
+    for _ in range(20):
+        changed = False
+        for sec in list(soup.find_all("section")):
+            cls = sec.get("class") or []
+            if not cls or "ltx_bibliography" in cls:
+                continue  # 参考文献随所属章节移动，单独处理反而打乱顺序
+            if "ltx_section" in cls or "ltx_appendix" in cls:
+                if sec.find_parent("section") is not None:
+                    sec.extract()
+                    article.append(sec)
+                    changed = True
+                    moved += 1
+            elif "ltx_subsection" in cls:
+                target = sec.find_parent("section", class_="ltx_section")
+                if target is not None and sec.parent is not target:
+                    sec.extract()
+                    target.append(sec)
+                    changed = True
+                    moved += 1
+            elif "ltx_subsubsection" in cls:
+                target = sec.find_parent("section", class_="ltx_subsection")
+                if target is not None and sec.parent is not target:
+                    sec.extract()
+                    target.append(sec)
+                    changed = True
+                    moved += 1
+        if not changed:
+            break
+    # 同一畸形还会把图表塞进代码块（2404.01318 的 Table 1 就在
+    # <code class="ltx_verbatim"> 里）。这些块级结构不属于代码内容，
+    # 挂回最近的 section 末尾即可恢复。
+    for vb in weird:
+        parent_sec = vb.find_parent("section")
+        if parent_sec is None:
+            continue
+        for node in vb.find_all(["figure", "table"], recursive=False):
+            node.extract()
+            parent_sec.append(node)
+            moved += 1
+    return moved
+
+
 def parse_arxiv_html(
     html_path: str | Path,
     *,
@@ -1092,6 +1178,9 @@ def parse_arxiv_html(
     """
     html_path = Path(html_path)
     soup = BeautifulSoup(html_path.read_text(encoding="utf-8"), "html.parser")
+    # 先修复畸形 HTML（未闭合 verbatim 吞掉后续章节），否则后面按顶层 section
+    # 遍历时会整段丢失（2404.01318 只剩到 3.2 节）。
+    _repair_swallowed_sections(soup)
     img_mapping = img_mapping or {}
     # 非本地模式下用此基准把 HTML 里的相对图片路径补全为完整网络 URL。
     # ar5iv 的 <img src> 形如 "2605.26158v1/x1.png"（相对 HTML 文档根）。
@@ -1213,9 +1302,20 @@ def parse_arxiv_html(
 
     doc_title = soup.find(class_="ltx_title_document")
     if doc_title:
+        # ACL 等会议论文把 "WARNING: This paper contains model outputs…" 提示塞在
+        # <h1 class="ltx_title_document"> 里（fa-warning 图标 + 橙色文字，
+        # 2410.10700）。直接取全文会把警告拼进标题和输出文件名。在副本上剔除
+        # 这些 aria-hidden 的装饰块，不改原 soup（避免影响译文回写）。
+        title_source = doc_title
+        if doc_title.find(attrs={"aria-hidden": "true"}) is not None:
+            title_source = BeautifulSoup(str(doc_title), "html.parser").find(
+                class_="ltx_title_document")
+            for deco in title_source.find_all(attrs={"aria-hidden": "true"}):
+                host = deco.find_parent(class_="ltx_inline-block")
+                (host or deco).decompose()
         # 标题需「可读化」：装饰性公式解包（如 \overline{\hbox{StrongREJECT}} →
         # StrongREJECT），否则公式源码会进入 markdown 首行与输出文件名。
-        title_plain = _simplify_tex_plain(_plain_text(doc_title))
+        title_plain = _simplify_tex_plain(_plain_text(title_source))
         blocks.append(Block(kind="title", level=1,
                             text=title_plain,
                             raw=title_plain,
@@ -2056,6 +2156,27 @@ def _walk_section(sec: Tag, blocks: list[Block], img_mapping: dict[str, str],
             _append_listing(child, blocks)
             continue
 
+        # LaTeXML 把自定义浮动环境（如 \begin{myfloat}）渲染成
+        # <figure class="ltx_float ltx_float_xxx">，真正的 ltx_figure / ltx_table
+        # 嵌在它的 flex 容器里（2404.01318 的 Table 2/3）。不认识这个容器会让
+        # 整张表被静默丢弃，这里递归分发其内部的图表节点（只看最外层，
+        # 内层由对应分支自行处理）。算法块同样带 ltx_float_algorithm，
+        # 已在上面的分支拦下，不会走到这里。
+        if "ltx_float" in cls:
+            for sub in child.find_all(["figure", "table"], recursive=True):
+                parent_fig = sub.find_parent("figure")
+                if parent_fig is not None and parent_fig is not child:
+                    continue
+                sub_cls = sub.get("class") or []
+                if sub.name == "table":
+                    if "ltx_equation" not in sub_cls:
+                        _append_table(sub, blocks)
+                elif "ltx_table" in sub_cls:
+                    _append_table(sub, blocks)
+                elif "ltx_figure" in sub_cls:
+                    _append_figure(sub, blocks, img_mapping, base_url)
+            continue
+
 
 def _append_equation(eq: Tag, blocks: list[Block], html_id: str | None = None) -> None:
     is_group = "ltx_equationgroup" in (eq.get("class") or [])
@@ -2239,6 +2360,17 @@ def _append_caption_block(figure: Tag, blocks: list[Block]) -> bool:
 
 def _append_figure(fig: Tag, blocks: list[Block], img_mapping: dict[str, str],
                    base_url: str = "") -> None:
+    # LaTeXML 偶尔把纯表格渲染成 <figure class="ltx_figure ltx_figure_panel">，
+    # 内部只有 <table class="ltx_tabular">、没有任何 <img>，题注仍写成
+    # "Table 2:"（2404.01318 的自定义 float）。按图片处理会整表丢失，这里转交
+    # 表格分支。条件必须限定题注为 "Table N"：算法块、Example 输出框内部同样
+    # 有排版用的 ltx_tabular，误判会把伪代码/示例整块吃掉。
+    if fig.find(["img", "object"]) is None and fig.find("table") is not None:
+        _cap = fig.find(class_="ltx_caption")
+        if _cap is not None and re.match(r"Table\s+\d", _plain_text(_cap).strip()):
+            _append_table(fig, blocks)
+            return
+
     # ar5iv 中"并列多图"结构：一个外层 <figure class="ltx_figure"> 包了一个
     # ltx_flex_figure 容器，内部并排放了多个 <figure class="ltx_figure_panel">，
     # 每个 panel 是独立的子图（含自己的 <img> + figcaption）。若直接对外层
@@ -2428,7 +2560,12 @@ def _append_listing(fig: Tag, blocks: list[Block]) -> None:
         listing = fig  # 可能是裸 ltx_listing div（非 figure 包裹）
 
     rows: list[tuple[str, str]] = []  # (label, content)
-    for line_div in listing.find_all(class_="ltx_listingline", recursive=False):
+    # LaTeXML 有时给算法块套两层 ltx_listing：外层只有一个 wrapper listingline，
+    # 真正的代码行在内层（2410.10700 的 Algorithm 1）。只取直接子行会把整段
+    # 伪代码吞成一行、全挤进表格的一个单元格，因此递归取所有"叶子"行，
+    # 同时跳过含嵌套行的 wrapper，避免重复输出。
+    for line_div in [ln for ln in listing.find_all(class_="ltx_listingline")
+                     if ln.find(class_="ltx_listingline") is None]:
         # 行号标签
         tag = line_div.find(class_="ltx_tag_listingline")
         line_no = ""
@@ -2997,7 +3134,9 @@ def _collect_table_text(tbl: Tag) -> str:
         # 块内绝不能出现空行：CommonMark 的 HTML 块以空行结束，一旦出现空行，
         # 后面半张表就会被当 markdown 解析，结构全毁。
         html = re.sub(r"\n[ \t]*\n+", "\n", html)
-        return html.strip() + "\n"
+        # 末尾不保留换行：_render_block_md 会统一补一个 \n，并在块间补空行。
+        # 这里多带一个会让表注与表格之间出现两个空行（Typora 里看到多余空行）。
+        return html.strip()
 
     # ===== 后续是简单表格 markdown 路径（保持原行为）=====
 
